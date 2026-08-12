@@ -9,15 +9,56 @@ import { randomUUID, timingSafeEqual } from "crypto";
 // Метаданные большой конфигурации помещаются с запасом.
 const MAX_BODY = 64 * 1024 * 1024; // 64 МБ
 
-// ─── Хранилище данных ────────────────────────────────────────────────────────
-const store = {
-  metadata: {},        // { "Документ.СчетНаОплату": { ... } }
-  lastUpdate: null,
-  pendingTasks: new Map(), // id → { id, type, payload, status, result, error }
-  lastPoll: 0,         // время последнего /poll от обработки 1С (мс)
-  pollCount: 0,
-  pollSources: new Map(), // источник → время последнего опроса; ловит две базы на одном релее
-};
+// ─── Комнаты ─────────────────────────────────────────────────────────────────
+// Одна инсталляция релея обслуживает НЕСКОЛЬКО баз сразу: у каждой своя очередь.
+// Комната берётся из пути: /r/<room>/poll, /r/<room>/task и т.д.
+// Путь без префикса = комната "default" — так работают старые обработки, которые
+// про комнаты не знают (обратная совместимость, ломать открытые у клиентов .epf нельзя).
+//
+// Зачем: раньше две базы на одном релее забирали задачи из ОДНОЙ очереди
+// round-robin, и половина кода уходила не в ту базу. Теперь это невозможно.
+const DEFAULT_ROOM = "default";
+const rooms = new Map();
+
+function newRoom(name) {
+  return {
+    name,
+    metadata: {},          // { "Документ.СчетНаОплату": { ... } }
+    lastUpdate: null,
+    pendingTasks: new Map(), // id → { id, type, payload, status, result, error }
+    lastPoll: 0,           // время последнего /poll от обработки 1С (мс)
+    pollCount: 0,
+    pollSources: new Map(), // источник → время; ловит две обработки в одной комнате
+    info: null,            // что база сказала о себе (/push/hello): ИБ, конфигурация, пользователь
+    createdAt: Date.now(),
+  };
+}
+
+// Имя комнаты нормализуем: это часть пути и имя файла кеша.
+function normRoom(raw) {
+  const s = String(raw || "").trim().toLowerCase().replace(/[^a-z0-9_.-]/g, "_").slice(0, 40);
+  return s || DEFAULT_ROOM;
+}
+
+function getRoom(name) {
+  const key = normRoom(name);
+  let r = rooms.get(key);
+  if (!r) {
+    r = newRoom(key);
+    rooms.set(key, r);
+    loadMetadata(r);
+    if (key !== DEFAULT_ROOM) log(`Новая комната: ${key}`);
+  }
+  return r;
+}
+
+// Разбор пути: "/r/cdm/poll" → { room: "cdm", rest: "/poll" }, "/poll" → { room: "default", rest: "/poll" }
+function splitRoom(url) {
+  const clean = (url || "/").split("?")[0];
+  const m = clean.match(/^\/r\/([^/]+)(\/.*)?$/);
+  if (m) return { room: normRoom(decodeURIComponent(m[1])), rest: m[2] || "/" };
+  return { room: DEFAULT_ROOM, rest: clean };
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Порт и файл кеша метаданных параметризуются через env (для нескольких баз).
@@ -31,30 +72,32 @@ const HOST = process.env.MCP_HOST || "127.0.0.1";
 // проходят без токена. Если MCP_TOKEN пуст — проверка отключена (старое поведение).
 const TOKEN = process.env.MCP_TOKEN || "";
 // Режим облачного релея: обработка 1С ходит на публичный адрес и токен слать не умеет,
-// поэтому worker-эндпоинты (/poll, /push/*) пускаем без токена. Команды выполнения кода
+// поэтому worker-эндпоинты (/poll, /push/*) пускаются без токена. Команды выполнения кода
 // (/task, /query) ВСЕГДА под токеном. Включать только когда адрес релея непубличен/неугадываем.
 const OPEN_WORKER = process.env.MCP_OPEN_WORKER === "1";
-const META_FILE = process.env.MCP_META
-  ? path.join(__dirname, process.env.MCP_META)
-  : path.join(__dirname, PORT === 3030 ? "meta.json" : `meta_${PORT}.json`);
+const BASE_META = process.env.MCP_META || (PORT === 3030 ? "meta.json" : `meta_${PORT}.json`);
 
-function loadMetadata() {
+function metaFile(room) {
+  if (room.name === DEFAULT_ROOM) return path.join(__dirname, BASE_META);
+  return path.join(__dirname, `meta_room_${room.name}.json`);
+}
+
+function loadMetadata(room) {
   try {
-    const raw = fs.readFileSync(META_FILE, "utf8");
-    const saved = JSON.parse(raw);
-    store.metadata  = saved.metadata  ?? {};
-    store.lastUpdate = saved.lastUpdate ?? null;
-    log(`Метаданные загружены из кеша: ${Object.keys(store.metadata).length} объектов`);
+    const saved = JSON.parse(fs.readFileSync(metaFile(room), "utf8"));
+    room.metadata   = saved.metadata   ?? {};
+    room.lastUpdate = saved.lastUpdate ?? null;
+    log(`[${room.name}] метаданные из кеша: ${Object.keys(room.metadata).length} объектов`);
   } catch {
-    log("Кеш метаданных не найден — ждём экспорта из 1С");
+    log(`[${room.name}] кеша метаданных нет — ждём экспорта из 1С`);
   }
 }
 
-function saveMetadata() {
+function saveMetadata(room) {
   try {
-    fs.writeFileSync(META_FILE, JSON.stringify({ metadata: store.metadata, lastUpdate: store.lastUpdate }), "utf8");
+    fs.writeFileSync(metaFile(room), JSON.stringify({ metadata: room.metadata, lastUpdate: room.lastUpdate }), "utf8");
   } catch (e) {
-    log(`Ошибка сохранения кеша: ${e.message}`);
+    log(`[${room.name}] ошибка сохранения кеша: ${e.message}`);
   }
 }
 
@@ -84,9 +127,9 @@ function isLocalDirect(req) {
 
 // Эндпоинты, которые дёргает ТОЛЬКО обработка 1С (worker). Их можно пускать без
 // токена при прямом локальном запросе. Всё остальное (/task, /query — выполнение
-// кода, /metadata, /status) требует токен ВСЕГДА — это защита в глубину: даже если
-// туннель не проставил форвард-заголовки (например ngrok tcp), RCE недостижим.
-const WORKER_ENDPOINTS = new Set(["/poll", "/push/result", "/push/metadata"]);
+// кода, /metadata, /status, /rooms) требует токен ВСЕГДА — это защита в глубину: даже
+// если туннель не проставил форвард-заголовки (например ngrok tcp), RCE недостижим.
+const WORKER_ENDPOINTS = new Set(["/poll", "/push/result", "/push/metadata", "/push/hello"]);
 
 // Сравнение токена за постоянное время (без раннего выхода — нет тайминг-оракула).
 function tokenMatches(provided) {
@@ -97,11 +140,10 @@ function tokenMatches(provided) {
   return timingSafeEqual(a, b);
 }
 
-function isAllowed(req) {
+function isAllowed(req, rest) {
   if (!TOKEN) return true;            // токен не настроен — старое поведение (только localhost)
-  const path = (req.url || "").split("?")[0];
   // Worker-эндпоинты: локально (прямой localhost) ИЛИ в режиме облачного релея — без токена.
-  if (WORKER_ENDPOINTS.has(path) && (isLocalDirect(req) || OPEN_WORKER)) return true;
+  if (WORKER_ENDPOINTS.has(rest) && (isLocalDirect(req) || OPEN_WORKER)) return true;
   return tokenMatches(req.headers["x-bridge-token"]);
 }
 
@@ -114,9 +156,11 @@ const httpServer = http.createServer((req, res) => {
 
   if (req.method === "OPTIONS") { res.writeHead(200); res.end(); return; }
 
+  const { room: roomName, rest } = splitRoom(req.url);
+
   // Токен-гейт: локальные запросы (обработка 1С на localhost) — без токена,
   // удалённые (mcp.js с другого компа) — только с верным X-Bridge-Token.
-  if (!isAllowed(req)) {
+  if (!isAllowed(req, rest)) {
     log(`Отклонён запрос без токена от ${req.socket.remoteAddress}`);
     res.writeHead(401);
     res.end(JSON.stringify({ error: "Unauthorized" }));
@@ -144,7 +188,7 @@ const httpServer = http.createServer((req, res) => {
       let body = chunks.length ? Buffer.concat(chunks).toString("utf8") : "";
       if (body.charCodeAt(0) === 0xFEFF) body = body.slice(1); // strip BOM (1С в режиме 8.2 шлёт с меткой)
       const data = body ? JSON.parse(body) : {};
-      await route(req.method, req.url, data, res, req);
+      await route(req.method, rest, data, res, req, roomName);
     } catch {
       res.writeHead(400);
       res.end(JSON.stringify({ error: "Invalid JSON" }));
@@ -153,45 +197,88 @@ const httpServer = http.createServer((req, res) => {
 });
 
 // Отметить опрос от обработки 1С. Источник — внешний IP (через форвардер/релей это
-// адрес форвардера), нужен чтобы увидеть, что на одну очередь сели ДВЕ базы:
-// тогда релей раздаёт задачи round-robin и половина уходит не туда.
-function notePoll(req) {
-  store.lastPoll = Date.now();
-  store.pollCount++;
+// адрес форвардера), нужен чтобы увидеть, что в одну комнату сели ДВЕ базы:
+// тогда очередь разбирается наперегонки и половина задач уходит не туда.
+function notePoll(room, req) {
+  room.lastPoll = Date.now();
+  room.pollCount++;
   const src = (req && (req.headers["cf-connecting-ip"] || req.headers["x-real-ip"]
     || (req.headers["x-forwarded-for"] || "").split(",")[0].trim()
     || req.socket.remoteAddress)) || "?";
-  store.pollSources.set(src, Date.now());
-  if (store.pollSources.size > 8) {
-    for (const [k, t] of store.pollSources) if (Date.now() - t > 120000) store.pollSources.delete(k);
+  room.pollSources.set(src, Date.now());
+  if (room.pollSources.size > 8) {
+    for (const [k, t] of room.pollSources) if (Date.now() - t > 120000) room.pollSources.delete(k);
   }
 }
 
-// Кто опрашивал очередь за последние 60 сек.
-function activeWorkers() {
+// Кто опрашивал комнату за последние 60 сек.
+function activeWorkers(room) {
   const now = Date.now();
-  return [...store.pollSources.entries()].filter(([, t]) => now - t < 60000).map(([k]) => k);
+  return [...room.pollSources.entries()].filter(([, t]) => now - t < 60000).map(([k]) => k);
 }
 
-async function route(method, url, data, res, req) {
+function roomStatus(room) {
+  return {
+    room: room.name,
+    objectsCount: Object.keys(room.metadata).length,
+    lastUpdate: room.lastUpdate,
+    pendingTasks: room.pendingTasks.size,
+    workerOnline: room.lastPoll > 0 && Date.now() - room.lastPoll < WORKER_STALE_MS,
+    workerLastPollSec: room.lastPoll ? Math.round((Date.now() - room.lastPoll) / 1000) : null,
+    workerPolls: room.pollCount,
+    workerSources: activeWorkers(room).length,
+    info: room.info,
+  };
+}
+
+async function route(method, url, data, res, req, roomName) {
+  const room = getRoom(roomName);
+
+  // GET /rooms — какие базы сейчас на связи (по всем комнатам). Только под токеном.
+  if (method === "GET" && url === "/rooms") {
+    const list = [...rooms.values()]
+      .map(roomStatus)
+      .sort((a, b) => Number(b.workerOnline) - Number(a.workerOnline) || a.room.localeCompare(b.room));
+    res.writeHead(200);
+    res.end(JSON.stringify({ rooms: list }));
+    return;
+  }
+
+  // POST /push/hello — обработка представляется при старте: что за база, кто работает.
+  // Благодаря этому в /rooms видно «cdm_trade, УТ 11.5, АртамоновА», а не голый ключ.
+  if (method === "POST" && url === "/push/hello") {
+    room.info = {
+      ib:        data.ib ?? null,
+      config:    data.config ?? null,
+      version:   data.version ?? null,
+      platform:  data.platform ?? null,
+      user:      data.user ?? null,
+      helloAt:   new Date().toISOString(),
+    };
+    log(`[${room.name}] подключилась база: ${data.ib ?? "?"} / ${data.config ?? "?"} / ${data.user ?? "?"}`);
+    res.writeHead(200);
+    res.end(JSON.stringify({ ok: true, room: room.name }));
+    return;
+  }
+
   // POST /push/metadata — 1С отправляет структуру метаданных
   if (method === "POST" && url === "/push/metadata") {
     const objects = data.objects ?? [];
     for (const obj of objects) {
-      store.metadata[obj.fullName ?? `${obj.type}.${obj.name}`] = obj;
+      room.metadata[obj.fullName ?? `${obj.type}.${obj.name}`] = obj;
     }
-    store.lastUpdate = new Date().toISOString();
-    saveMetadata();
-    log(`Метаданные обновлены: +${objects.length} объектов (всего: ${Object.keys(store.metadata).length})`);
+    room.lastUpdate = new Date().toISOString();
+    saveMetadata(room);
+    log(`[${room.name}] метаданные обновлены: +${objects.length} (всего: ${Object.keys(room.metadata).length})`);
     res.writeHead(200);
-    res.end(JSON.stringify({ ok: true, total: Object.keys(store.metadata).length }));
+    res.end(JSON.stringify({ ok: true, total: Object.keys(room.metadata).length }));
     return;
   }
 
   // GET /poll — 1С опрашивает наличие задач от Claude
-  if (method === "GET" && url.split("?")[0] === "/poll") {
-    notePoll(req);
-    for (const [id, task] of store.pendingTasks) {
+  if (method === "GET" && url === "/poll") {
+    notePoll(room, req);
+    for (const [id, task] of room.pendingTasks) {
       if (task.status === "pending") {
         task.status = "processing";
         res.writeHead(200);
@@ -212,40 +299,31 @@ async function route(method, url, data, res, req) {
 
   // POST /push/result — 1С возвращает результат задачи
   if (method === "POST" && url === "/push/result") {
-    const task = store.pendingTasks.get(data.id);
+    const task = room.pendingTasks.get(data.id);
     if (task) {
       task.status = data.error ? "error" : "done";
       task.result = data.result;
       task.error  = data.error;
-      log(`Результат [${task.type}/${data.id}]: ${data.error ? "ОШИБКА" : "OK"}`);
+      log(`[${room.name}] результат [${task.type}/${data.id}]: ${data.error ? "ОШИБКА" : "OK"}`);
     }
     res.writeHead(200);
     res.end(JSON.stringify({ ok: true }));
     return;
   }
 
-  // GET /status — статус моста.
+  // GET /status — статус комнаты.
   // objectsCount/lastUpdate — это ФАЙЛОВЫЙ КЕШ метаданных, он жив и когда 1С офлайн.
   // Живость канала показывают только worker* поля (опрос от обработки).
   if (method === "GET" && url === "/status") {
-    const workers = activeWorkers();
     res.writeHead(200);
-    res.end(JSON.stringify({
-      objectsCount: Object.keys(store.metadata).length,
-      lastUpdate: store.lastUpdate,
-      pendingTasks: store.pendingTasks.size,
-      workerOnline: store.lastPoll > 0 && Date.now() - store.lastPoll < WORKER_STALE_MS,
-      workerLastPollSec: store.lastPoll ? Math.round((Date.now() - store.lastPoll) / 1000) : null,
-      workerPolls: store.pollCount,
-      workerSources: workers.length,
-    }));
+    res.end(JSON.stringify(roomStatus(room)));
     return;
   }
 
   // GET /metadata — все метаданные для MCP-клиента
   if (method === "GET" && url === "/metadata") {
     res.writeHead(200);
-    res.end(JSON.stringify({ objects: store.metadata, lastUpdate: store.lastUpdate }));
+    res.end(JSON.stringify({ objects: room.metadata, lastUpdate: room.lastUpdate }));
     return;
   }
 
@@ -257,10 +335,10 @@ async function route(method, url, data, res, req) {
       return;
     }
     const id = `q_${randomUUID()}`;
-    store.pendingTasks.set(id, { id, type: "query", payload: data.query, status: "pending", result: null, error: null });
-    log(`Запрос [query/${id}]: ${data.query.slice(0, 80)}`);
+    room.pendingTasks.set(id, { id, type: "query", payload: data.query, status: "pending", result: null, error: null });
+    log(`[${room.name}] запрос [query/${id}]: ${data.query.slice(0, 80)}`);
     try {
-      const result = await waitForResult(id);
+      const result = await waitForResult(room, id);
       res.writeHead(200);
       res.end(JSON.stringify({ ok: true, result }));
     } catch (e) {
@@ -279,12 +357,12 @@ async function route(method, url, data, res, req) {
       return;
     }
     const id = `t_${randomUUID()}`;
-    store.pendingTasks.set(id, { id, type: data.type, payload: data.payload, status: "pending", result: null, error: null });
-    log(`Задача [${data.type}/${id}]: ${JSON.stringify(data.payload).slice(0, 80)}`);
+    room.pendingTasks.set(id, { id, type: data.type, payload: data.payload, status: "pending", result: null, error: null });
+    log(`[${room.name}] задача [${data.type}/${id}]: ${JSON.stringify(data.payload).slice(0, 80)}`);
     try {
       // Клиент может попросить свой срок ожидания (load_extension, тяжёлые запросы).
       const want = Number(data.timeout_ms) > 0 ? Number(data.timeout_ms) : DEFAULT_TASK_TIMEOUT_MS;
-      const result = await waitForResult(id, Math.min(want, 30 * 60 * 1000));
+      const result = await waitForResult(room, id, Math.min(want, 30 * 60 * 1000));
       res.writeHead(200);
       res.end(JSON.stringify({ ok: true, result }));
     } catch (e) {
@@ -299,58 +377,63 @@ async function route(method, url, data, res, req) {
 }
 
 // Диагноз на момент таймаута: молчит канал или молчит сама 1С — лечится это по-разному.
-function timeoutReason(task, sec) {
-  const workers = activeWorkers();
-  if (!store.lastPoll) {
-    return `Таймаут ${sec} сек: обработка 1С НИ РАЗУ не опрашивала мост с момента старта релея.`
-      + ` Открыть «МостMCP» и нажать «Старт онлайн» (или проверить форвардер на терминале).`;
+function timeoutReason(room, task, sec) {
+  const workers = activeWorkers(room);
+  const where = room.name === DEFAULT_ROOM ? "" : ` [комната ${room.name}]`;
+  if (!room.lastPoll) {
+    const others = [...rooms.values()].filter((r) => r !== room && r.lastPoll && Date.now() - r.lastPoll < WORKER_STALE_MS);
+    let hint = `Таймаут ${sec} сек${where}: обработка 1С НИ РАЗУ не опрашивала мост.`
+      + ` Открыть «МостMCP» и нажать «Старт онлайн» (или проверить форвардер).`;
+    if (others.length) hint += ` На связи другие комнаты: ${others.map((r) => r.name).join(", ")} — возможно, выбрана не та.`;
+    return hint;
   }
-  const age = Math.round((Date.now() - store.lastPoll) / 1000);
+  const age = Math.round((Date.now() - room.lastPoll) / 1000);
   if (age > 15) {
-    return `Таймаут ${sec} сек: обработка 1С молчит уже ${age} сек (последний опрос был).`
-      + ` Сеанс закрыт, форвардер упал или сеть до релея. Всего опросов: ${store.pollCount}.`;
+    return `Таймаут ${sec} сек${where}: обработка 1С молчит уже ${age} сек.`
+      + ` Сеанс закрыт, форвардер упал или нет сети до релея. Всего опросов: ${room.pollCount}.`;
   }
   if (task && task.status === "processing") {
-    return `Таймаут ${sec} сек: 1С задачу ЗАБРАЛА (опрос ${age} сек назад), но не вернула результат.`
+    return `Таймаут ${sec} сек${where}: 1С задачу ЗАБРАЛА (опрос ${age} сек назад), но не вернула результат.`
       + ` Скорее всего запрос долгий или база висит — поднять timeout_sec.`;
   }
   if (workers.length > 1) {
-    return `Таймаут ${sec} сек: очередь опрашивают ${workers.length} воркера — задачу перехватила ЧУЖАЯ база.`
-      + ` Оставить на релее одну обработку.`;
+    return `Таймаут ${sec} сек${where}: комнату опрашивают ${workers.length} воркера — задачу перехватила ЧУЖАЯ база.`
+      + ` Развести базы по разным комнатам (/r/<имя>).`;
   }
-  return `Таймаут ${sec} сек: 1С опрашивала ${age} сек назад, но задачу не взяла.`;
+  return `Таймаут ${sec} сек${where}: 1С опрашивала ${age} сек назад, но задачу не взяла.`;
 }
 
 const DEFAULT_TASK_TIMEOUT_MS = Number(process.env.MCP_TASK_TIMEOUT_MS) || 120000;
 // За сколько молчания считаем обработку отвалившейся (опрос идёт раз в 2 сек).
 const WORKER_STALE_MS = Number(process.env.MCP_WORKER_STALE_MS) || 15000;
 
-function waitForResult(id, ms = DEFAULT_TASK_TIMEOUT_MS) {
+function waitForResult(room, id, ms = DEFAULT_TASK_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + ms;
     const iv = setInterval(() => {
-      const task = store.pendingTasks.get(id);
+      const task = room.pendingTasks.get(id);
       if (!task) { clearInterval(iv); reject(new Error("Задача удалена")); return; }
       if (task.status === "done") {
         clearInterval(iv);
-        store.pendingTasks.delete(id);
+        room.pendingTasks.delete(id);
         resolve(task.result);
       } else if (task.status === "error") {
         clearInterval(iv);
-        store.pendingTasks.delete(id);
+        room.pendingTasks.delete(id);
         reject(new Error(task.error));
       } else if (Date.now() > deadline) {
         clearInterval(iv);
-        const reason = timeoutReason(task, Math.round(ms / 1000));
-        store.pendingTasks.delete(id);
+        const reason = timeoutReason(room, task, Math.round(ms / 1000));
+        room.pendingTasks.delete(id);
         reject(new Error(reason));
       }
     }, 300);
   });
 }
 
-loadMetadata();
+// Комната по умолчанию поднимается сразу — чтобы кеш метаданных подхватился на старте.
+getRoom(DEFAULT_ROOM);
 httpServer.listen(PORT, HOST, () =>
-  log(`HTTP сервер запущен на http://${HOST}:${PORT} (кеш: ${path.basename(META_FILE)})`
+  log(`HTTP сервер запущен на http://${HOST}:${PORT} (кеш: ${BASE_META}, комнаты: /r/<имя>/…)`
     + (TOKEN ? " [токен включён]" : (HOST !== "127.0.0.1" ? " [ВНИМАНИЕ: открыт по сети без токена]" : "")))
 );
