@@ -14,6 +14,9 @@ const store = {
   metadata: {},        // { "Документ.СчетНаОплату": { ... } }
   lastUpdate: null,
   pendingTasks: new Map(), // id → { id, type, payload, status, result, error }
+  lastPoll: 0,         // время последнего /poll от обработки 1С (мс)
+  pollCount: 0,
+  pollSources: new Map(), // источник → время последнего опроса; ловит две базы на одном релее
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -138,9 +141,10 @@ const httpServer = http.createServer((req, res) => {
   req.on("end", async () => {
     if (aborted) return;
     try {
-      const body = chunks.length ? Buffer.concat(chunks).toString("utf8") : "";
+      let body = chunks.length ? Buffer.concat(chunks).toString("utf8") : "";
+      if (body.charCodeAt(0) === 0xFEFF) body = body.slice(1); // strip BOM (1С в режиме 8.2 шлёт с меткой)
       const data = body ? JSON.parse(body) : {};
-      await route(req.method, req.url, data, res);
+      await route(req.method, req.url, data, res, req);
     } catch {
       res.writeHead(400);
       res.end(JSON.stringify({ error: "Invalid JSON" }));
@@ -148,7 +152,28 @@ const httpServer = http.createServer((req, res) => {
   });
 });
 
-async function route(method, url, data, res) {
+// Отметить опрос от обработки 1С. Источник — внешний IP (через форвардер/релей это
+// адрес форвардера), нужен чтобы увидеть, что на одну очередь сели ДВЕ базы:
+// тогда релей раздаёт задачи round-robin и половина уходит не туда.
+function notePoll(req) {
+  store.lastPoll = Date.now();
+  store.pollCount++;
+  const src = (req && (req.headers["cf-connecting-ip"] || req.headers["x-real-ip"]
+    || (req.headers["x-forwarded-for"] || "").split(",")[0].trim()
+    || req.socket.remoteAddress)) || "?";
+  store.pollSources.set(src, Date.now());
+  if (store.pollSources.size > 8) {
+    for (const [k, t] of store.pollSources) if (Date.now() - t > 120000) store.pollSources.delete(k);
+  }
+}
+
+// Кто опрашивал очередь за последние 60 сек.
+function activeWorkers() {
+  const now = Date.now();
+  return [...store.pollSources.entries()].filter(([, t]) => now - t < 60000).map(([k]) => k);
+}
+
+async function route(method, url, data, res, req) {
   // POST /push/metadata — 1С отправляет структуру метаданных
   if (method === "POST" && url === "/push/metadata") {
     const objects = data.objects ?? [];
@@ -164,7 +189,8 @@ async function route(method, url, data, res) {
   }
 
   // GET /poll — 1С опрашивает наличие задач от Claude
-  if (method === "GET" && url === "/poll") {
+  if (method === "GET" && url.split("?")[0] === "/poll") {
+    notePoll(req);
     for (const [id, task] of store.pendingTasks) {
       if (task.status === "pending") {
         task.status = "processing";
@@ -198,13 +224,20 @@ async function route(method, url, data, res) {
     return;
   }
 
-  // GET /status — статус моста
+  // GET /status — статус моста.
+  // objectsCount/lastUpdate — это ФАЙЛОВЫЙ КЕШ метаданных, он жив и когда 1С офлайн.
+  // Живость канала показывают только worker* поля (опрос от обработки).
   if (method === "GET" && url === "/status") {
+    const workers = activeWorkers();
     res.writeHead(200);
     res.end(JSON.stringify({
       objectsCount: Object.keys(store.metadata).length,
       lastUpdate: store.lastUpdate,
       pendingTasks: store.pendingTasks.size,
+      workerOnline: store.lastPoll > 0 && Date.now() - store.lastPoll < WORKER_STALE_MS,
+      workerLastPollSec: store.lastPoll ? Math.round((Date.now() - store.lastPoll) / 1000) : null,
+      workerPolls: store.pollCount,
+      workerSources: workers.length,
     }));
     return;
   }
@@ -249,7 +282,9 @@ async function route(method, url, data, res) {
     store.pendingTasks.set(id, { id, type: data.type, payload: data.payload, status: "pending", result: null, error: null });
     log(`Задача [${data.type}/${id}]: ${JSON.stringify(data.payload).slice(0, 80)}`);
     try {
-      const result = await waitForResult(id);
+      // Клиент может попросить свой срок ожидания (load_extension, тяжёлые запросы).
+      const want = Number(data.timeout_ms) > 0 ? Number(data.timeout_ms) : DEFAULT_TASK_TIMEOUT_MS;
+      const result = await waitForResult(id, Math.min(want, 30 * 60 * 1000));
       res.writeHead(200);
       res.end(JSON.stringify({ ok: true, result }));
     } catch (e) {
@@ -263,7 +298,34 @@ async function route(method, url, data, res) {
   res.end(JSON.stringify({ error: "Not found" }));
 }
 
-function waitForResult(id, ms = 30000) {
+// Диагноз на момент таймаута: молчит канал или молчит сама 1С — лечится это по-разному.
+function timeoutReason(task, sec) {
+  const workers = activeWorkers();
+  if (!store.lastPoll) {
+    return `Таймаут ${sec} сек: обработка 1С НИ РАЗУ не опрашивала мост с момента старта релея.`
+      + ` Открыть «МостMCP» и нажать «Старт онлайн» (или проверить форвардер на терминале).`;
+  }
+  const age = Math.round((Date.now() - store.lastPoll) / 1000);
+  if (age > 15) {
+    return `Таймаут ${sec} сек: обработка 1С молчит уже ${age} сек (последний опрос был).`
+      + ` Сеанс закрыт, форвардер упал или сеть до релея. Всего опросов: ${store.pollCount}.`;
+  }
+  if (task && task.status === "processing") {
+    return `Таймаут ${sec} сек: 1С задачу ЗАБРАЛА (опрос ${age} сек назад), но не вернула результат.`
+      + ` Скорее всего запрос долгий или база висит — поднять timeout_sec.`;
+  }
+  if (workers.length > 1) {
+    return `Таймаут ${sec} сек: очередь опрашивают ${workers.length} воркера — задачу перехватила ЧУЖАЯ база.`
+      + ` Оставить на релее одну обработку.`;
+  }
+  return `Таймаут ${sec} сек: 1С опрашивала ${age} сек назад, но задачу не взяла.`;
+}
+
+const DEFAULT_TASK_TIMEOUT_MS = Number(process.env.MCP_TASK_TIMEOUT_MS) || 120000;
+// За сколько молчания считаем обработку отвалившейся (опрос идёт раз в 2 сек).
+const WORKER_STALE_MS = Number(process.env.MCP_WORKER_STALE_MS) || 15000;
+
+function waitForResult(id, ms = DEFAULT_TASK_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + ms;
     const iv = setInterval(() => {
@@ -279,8 +341,9 @@ function waitForResult(id, ms = 30000) {
         reject(new Error(task.error));
       } else if (Date.now() > deadline) {
         clearInterval(iv);
+        const reason = timeoutReason(task, Math.round(ms / 1000));
         store.pendingTasks.delete(id);
-        reject(new Error("Таймаут 30 сек: 1С не ответила. Убедитесь что обработка открыта в режиме онлайн."));
+        reject(new Error(reason));
       }
     }, 300);
   });
