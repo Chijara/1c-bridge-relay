@@ -431,6 +431,24 @@ function waitForResult(room, id, ms = DEFAULT_TASK_TIMEOUT_MS) {
   });
 }
 
+// Уборка брошенных комнат: база отключилась и больше не вернулась. Без неё список
+// подключений зарастает разовыми (тестовыми, разовыми выездами) и в нём не найти живых.
+// Комнату с непустым кешем метаданных не трогаем — он ещё пригодится, когда база вернётся.
+const ROOM_TTL_MS = Number(process.env.MCP_ROOM_TTL_MS) || 60 * 60 * 1000;
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, room] of rooms) {
+    if (key === DEFAULT_ROOM) continue;
+    if (room.pendingTasks.size) continue;
+    if (Object.keys(room.metadata).length) continue;
+    const idle = now - (room.lastPoll || room.createdAt);
+    if (idle > ROOM_TTL_MS) {
+      rooms.delete(key);
+      log(`[${key}] комната убрана: тишина ${Math.round(idle / 60000)} мин`);
+    }
+  }
+}, Math.max(5000, Math.min(5 * 60 * 1000, ROOM_TTL_MS / 2))).unref?.();
+
 // Комната по умолчанию поднимается сразу — чтобы кеш метаданных подхватился на старте.
 getRoom(DEFAULT_ROOM);
 httpServer.listen(PORT, HOST, () =>
