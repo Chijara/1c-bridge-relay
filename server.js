@@ -56,7 +56,11 @@ function getRoom(name) {
 function splitRoom(url) {
   const clean = (url || "/").split("?")[0];
   const m = clean.match(/^\/r\/([^/]+)(\/.*)?$/);
-  if (m) return { room: normRoom(decodeURIComponent(m[1])), rest: m[2] || "/" };
+  if (m) {
+    let decoded = m[1];
+    try { decoded = decodeURIComponent(m[1]); } catch { /* malformed % sequence: normalize as-is */ }
+    return { room: normRoom(decoded), rest: m[2] || "/" };
+  }
   return { room: DEFAULT_ROOM, rest: clean };
 }
 
@@ -158,6 +162,14 @@ const httpServer = http.createServer((req, res) => {
 
   const { room: roomName, rest } = splitRoom(req.url);
 
+  // Public liveness probe contains no database data. Render and the local watchdog
+  // can now distinguish a healthy process (200) from an auth rejection (401).
+  if (req.method === "GET" && rest === "/health") {
+    res.writeHead(200);
+    res.end(JSON.stringify({ ok: true, uptimeSec: Math.round(process.uptime()) }));
+    return;
+  }
+
   // Токен-гейт: локальные запросы (обработка 1С на localhost) — без токена,
   // удалённые (mcp.js с другого компа) — только с верным X-Bridge-Token.
   if (!isAllowed(req, rest)) {
@@ -170,6 +182,20 @@ const httpServer = http.createServer((req, res) => {
   const chunks = [];
   let bodySize = 0;
   let aborted = false;
+  req.setTimeout(180000, () => {
+    if (!res.headersSent) {
+      res.writeHead(408);
+      res.end(JSON.stringify({ error: "Request timeout" }));
+    }
+    req.destroy();
+  });
+  req.on("error", (e) => {
+    log(`Ошибка HTTP-запроса: ${e.message}`);
+    if (!res.headersSent) {
+      res.writeHead(400);
+      res.end(JSON.stringify({ error: "Bad request" }));
+    }
+  });
   req.on("data", (c) => {
     if (aborted) return;
     bodySize += c.length;
@@ -194,6 +220,11 @@ const httpServer = http.createServer((req, res) => {
       res.end(JSON.stringify({ error: "Invalid JSON" }));
     }
   });
+});
+
+httpServer.on("clientError", (err, socket) => {
+  log(`Некорректное HTTP-соединение: ${err.message}`);
+  if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
 });
 
 // Отметить опрос от обработки 1С. Источник — внешний IP (через форвардер/релей это
