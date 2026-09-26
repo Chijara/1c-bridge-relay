@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: onec-bridge-relay-managed-forms
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: MCP_TOKEN
+        generateValue: true
+      - key: MCP_OPEN_WORKER
+        value: "1"
+      - key: MCP_PERSISTENT_STORAGE
+        value: "0"
+      - key: MCP_STATE_DIR
+        value: /tmp/bridge-tasks

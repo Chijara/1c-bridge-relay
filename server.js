@@ -4,6 +4,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { randomUUID, timingSafeEqual } from "crypto";
+import { DurableTasks } from './durable-tasks.mjs';
 
 // Лимит размера тела запроса (защита от раздувания памяти/диска через /push/*).
 // Метаданные большой конфигурации помещаются с запасом.
@@ -80,6 +81,8 @@ const TOKEN = process.env.MCP_TOKEN || "";
 // (/task, /query) ВСЕГДА под токеном. Включать только когда адрес релея непубличен/неугадываем.
 const OPEN_WORKER = process.env.MCP_OPEN_WORKER === "1";
 const BASE_META = process.env.MCP_META || (PORT === 3030 ? "meta.json" : `meta_${PORT}.json`);
+const taskJournal = new DurableTasks(process.env.MCP_STATE_DIR || path.join(__dirname, `.state-${PORT}`));
+const PERSISTENT_VOLUME = process.env.MCP_PERSISTENT_STORAGE === '1';
 
 function metaFile(room) {
   if (room.name === DEFAULT_ROOM) return path.join(__dirname, BASE_META);
@@ -91,6 +94,7 @@ function loadMetadata(room) {
     const saved = JSON.parse(fs.readFileSync(metaFile(room), "utf8"));
     room.metadata   = saved.metadata   ?? {};
     room.lastUpdate = saved.lastUpdate ?? null;
+    room.metadataInfo = saved.metadataInfo ?? null;
     log(`[${room.name}] метаданные из кеша: ${Object.keys(room.metadata).length} объектов`);
   } catch {
     log(`[${room.name}] кеша метаданных нет — ждём экспорта из 1С`);
@@ -99,7 +103,7 @@ function loadMetadata(room) {
 
 function saveMetadata(room) {
   try {
-    fs.writeFileSync(metaFile(room), JSON.stringify({ metadata: room.metadata, lastUpdate: room.lastUpdate }), "utf8");
+    fs.writeFileSync(metaFile(room), JSON.stringify({ metadata: room.metadata, lastUpdate: room.lastUpdate, metadataInfo: room.metadataInfo }), "utf8");
   } catch (e) {
     log(`[${room.name}] ошибка сохранения кеша: ${e.message}`);
   }
@@ -133,7 +137,7 @@ function isLocalDirect(req) {
 // токена при прямом локальном запросе. Всё остальное (/task, /query — выполнение
 // кода, /metadata, /status, /rooms) требует токен ВСЕГДА — это защита в глубину: даже
 // если туннель не проставил форвард-заголовки (например ngrok tcp), RCE недостижим.
-const WORKER_ENDPOINTS = new Set(["/poll", "/push/result", "/push/metadata", "/push/hello"]);
+const WORKER_ENDPOINTS = new Set(["/poll", "/push/result", "/push/metadata", "/push/hello", "/push/progress"]);
 
 // Сравнение токена за постоянное время (без раннего выхода — нет тайминг-оракула).
 function tokenMatches(provided) {
@@ -259,11 +263,27 @@ function roomStatus(room) {
     workerPolls: room.pollCount,
     workerSources: activeWorkers(room).length,
     info: room.info,
+    protocolVersion: 3,
+    durableTasks: true,
+    storagePersistence: PERSISTENT_VOLUME ? 'persistent_volume_declared' : 'local_filesystem_unverified',
+    activeOperations: taskJournal.list(room.name).filter(t => ['pending', 'processing', 'unknown'].includes(t.status)).map(t => taskJournal.public(t, false)),
+    progress: room.progress ?? null,
   };
 }
 
 async function route(method, url, data, res, req, roomName) {
   const room = getRoom(roomName);
+  const respond = (body, status = 200) => { res.writeHead(status); res.end(JSON.stringify(body)); };
+  if (method === 'GET' && url === '/tasks') {
+    respond({ ok: true, tasks: taskJournal.list(room.name).slice(-100).map(t => taskJournal.public(t, false)) }); return;
+  }
+  const taskPath = url.match(/^\/tasks\/([a-zA-Z0-9_-]{8,100})$/);
+  if (method === 'GET' && taskPath) { respond(taskJournal.public(taskJournal.get(room.name, taskPath[1]))); return; }
+  if (method === 'POST' && url === '/tasks/cancel') { respond(taskJournal.cancel(room.name, data.id)); return; }
+  if (method === 'POST' && url === '/push/progress') {
+    room.progress = { ...data, receivedAt: Date.now() };
+    respond({ ok: true }); return;
+  }
 
   // GET /rooms — какие базы сейчас на связи (по всем комнатам). Только под токеном.
   if (method === "GET" && url === "/rooms") {
@@ -278,6 +298,9 @@ async function route(method, url, data, res, req, roomName) {
   // POST /push/hello — обработка представляется при старте: что за база, кто работает.
   // Благодаря этому в /rooms видно «cdm_trade, УТ 11.5, АртамоновА», а не голый ключ.
   if (method === "POST" && url === "/push/hello") {
+    if (Object.keys(room.metadata).length && (!room.metadataInfo?.config_fingerprint || room.metadataInfo.config_fingerprint !== data.config_fingerprint || room.metadataInfo.database_id !== data.database_id)) {
+      room.metadata = {}; room.lastUpdate = null; saveMetadata(room);
+    }
     room.info = {
       ib:        data.ib ?? null,
       config:    data.config ?? null,
@@ -285,6 +308,14 @@ async function route(method, url, data, res, req, roomName) {
       platform:  data.platform ?? null,
       user:      data.user ?? null,
       helloAt:   new Date().toISOString(),
+      database_id: data.database_id ?? null,
+      config_fingerprint: data.config_fingerprint ?? null,
+      session_id: data.session_id ?? null,
+      bridge_version: data.bridge_version ?? null,
+      capabilities: data.capabilities ?? [],
+      extensions: data.extensions ?? [],
+      fingerprint_scope: data.fingerprint_scope ?? null,
+      health_file: data.health_file ?? null,
     };
     log(`[${room.name}] подключилась база: ${data.ib ?? "?"} / ${data.config ?? "?"} / ${data.user ?? "?"}`);
     res.writeHead(200);
@@ -294,11 +325,16 @@ async function route(method, url, data, res, req, roomName) {
 
   // POST /push/metadata — 1С отправляет структуру метаданных
   if (method === "POST" && url === "/push/metadata") {
+    if (data.config_fingerprint && room.info?.config_fingerprint && data.config_fingerprint !== room.info.config_fingerprint) {
+      respond({ ok: false, error: 'metadata_fingerprint_mismatch' }, 409); return;
+    }
+    if (data.replace === true) room.metadata = {};
     const objects = data.objects ?? [];
     for (const obj of objects) {
       room.metadata[obj.fullName ?? `${obj.type}.${obj.name}`] = obj;
     }
     room.lastUpdate = new Date().toISOString();
+    room.metadataInfo = room.info;
     saveMetadata(room);
     log(`[${room.name}] метаданные обновлены: +${objects.length} (всего: ${Object.keys(room.metadata).length})`);
     res.writeHead(200);
@@ -309,6 +345,11 @@ async function route(method, url, data, res, req, roomName) {
   // GET /poll — 1С опрашивает наличие задач от Claude
   if (method === "GET" && url === "/poll") {
     notePoll(room, req);
+    const durable = taskJournal.next(room.name, room.info?.database_id);
+    if (durable) {
+      respond({ hasTask: true, id: durable.id, type: durable.type, payload: durable.payload,
+        expected_database_id: durable.expected_database_id, durable: true }); return;
+    }
     for (const [id, task] of room.pendingTasks) {
       if (task.status === "pending") {
         task.status = "processing";
@@ -330,6 +371,7 @@ async function route(method, url, data, res, req, roomName) {
 
   // POST /push/result — 1С возвращает результат задачи
   if (method === "POST" && url === "/push/result") {
+    if (taskJournal.get(room.name, data.id)) { respond(taskJournal.complete(room.name, data)); return; }
     const task = room.pendingTasks.get(data.id);
     if (task) {
       task.status = data.error ? "error" : "done";
@@ -338,7 +380,7 @@ async function route(method, url, data, res, req, roomName) {
       log(`[${room.name}] результат [${task.type}/${data.id}]: ${data.error ? "ОШИБКА" : "OK"}`);
     }
     res.writeHead(200);
-    res.end(JSON.stringify({ ok: true }));
+    res.end(JSON.stringify(task ? { ok: true, accepted: true } : { ok: false, accepted: false, error: 'unknown_operation' }));
     return;
   }
 
@@ -354,7 +396,7 @@ async function route(method, url, data, res, req, roomName) {
   // GET /metadata — все метаданные для MCP-клиента
   if (method === "GET" && url === "/metadata") {
     res.writeHead(200);
-    res.end(JSON.stringify({ objects: room.metadata, lastUpdate: room.lastUpdate }));
+    res.end(JSON.stringify({ objects: room.metadata, lastUpdate: room.lastUpdate, info: room.metadataInfo }));
     return;
   }
 
@@ -385,6 +427,27 @@ async function route(method, url, data, res, req, roomName) {
     if (!data.type || data.payload === undefined) {
       res.writeHead(400);
       res.end(JSON.stringify({ ok: false, error: "Укажите type и payload" }));
+      return;
+    }
+    if (data.operation_id || data.durable) {
+      if (data.expected_database_id && data.expected_database_id !== room.info?.database_id) {
+        respond({ ok: false, error: 'database_identity_mismatch' }, 409); return;
+      }
+      const timeout = Math.min(Math.max(Number(data.timeout_ms) || DEFAULT_TASK_TIMEOUT_MS, 1), 1800000);
+      let task;
+      try { task = taskJournal.create(room.name, data, timeout); }
+      catch (error) { respond({ ok: false, error: error.message }, 409); return; }
+      if (data.async === true) { respond(taskJournal.public(task, false)); return; }
+      const deadline = Date.now() + timeout;
+      while (Date.now() < deadline && !res.destroyed) {
+        task = taskJournal.get(room.name, task.id);
+        if (task.status === 'done') { respond({ ok: true, result: task.result, operation_id: task.id }); return; }
+        if (['error', 'expired', 'cancelled', 'unknown'].includes(task.status)) { respond({ ok: false, error: task.error, status: task.status, operation_id: task.id }); return; }
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+      task = taskJournal.get(room.name, task.id);
+      if (task.status === 'pending') task = taskJournal.update(task, { status: 'expired', error: 'Команда не успела начаться' });
+      if (!res.destroyed) respond({ ok: false, error: 'Ожидание завершено; состояние и результат сохранены. Используйте get_operation.', operation_id: task.id, status: task.status });
       return;
     }
     const id = `t_${randomUUID()}`;
