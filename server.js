@@ -3,7 +3,7 @@ import http from "http";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { randomUUID, timingSafeEqual } from "crypto";
+import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { DurableTasks } from './durable-tasks.mjs';
 
 // Лимит размера тела запроса (защита от раздувания памяти/диска через /push/*).
@@ -20,6 +20,7 @@ const MAX_BODY = 64 * 1024 * 1024; // 64 МБ
 // round-robin, и половина кода уходила не в ту базу. Теперь это невозможно.
 const DEFAULT_ROOM = "default";
 const rooms = new Map();
+const v2Sessions = new Map();
 
 function newRoom(name) {
   return {
@@ -51,6 +52,10 @@ function getRoom(name) {
     if (key !== DEFAULT_ROOM) log(`Новая комната: ${key}`);
   }
   return r;
+}
+
+function v2BaseId(info) {
+  return createHash("sha256").update(String(info?.ib || "unknown")).digest("hex").slice(0, 12);
 }
 
 // Разбор пути: "/r/cdm/poll" → { room: "cdm", rest: "/poll" }, "/poll" → { room: "default", rest: "/poll" }
@@ -218,7 +223,8 @@ const httpServer = http.createServer((req, res) => {
       let body = chunks.length ? Buffer.concat(chunks).toString("utf8") : "";
       if (body.charCodeAt(0) === 0xFEFF) body = body.slice(1); // strip BOM (1С в режиме 8.2 шлёт с меткой)
       const data = body ? JSON.parse(body) : {};
-      await route(req.method, rest, data, res, req, roomName);
+      const routeUrl = rest.startsWith("/v2/") ? req.url : rest;
+      await route(req.method, routeUrl, data, res, req, roomName);
     } catch {
       res.writeHead(400);
       res.end(JSON.stringify({ error: "Invalid JSON" }));
@@ -272,8 +278,12 @@ function roomStatus(room) {
 }
 
 async function route(method, url, data, res, req, roomName) {
-  const room = getRoom(roomName);
   const respond = (body, status = 200) => { res.writeHead(status); res.end(JSON.stringify(body)); };
+  if (url.startsWith("/v2/")) {
+    await routeV2(method, url, data, res, req, respond);
+    return;
+  }
+  const room = getRoom(roomName);
   if (method === 'GET' && url === '/tasks') {
     respond({ ok: true, tasks: taskJournal.list(room.name).slice(-100).map(t => taskJournal.public(t, false)) }); return;
   }
@@ -468,6 +478,105 @@ async function route(method, url, data, res, req, roomName) {
 
   res.writeHead(404);
   res.end(JSON.stringify({ error: "Not found" }));
+}
+
+async function routeV2(method, url, data, res, req, respond) {
+  const parsed = new URL(url, "http://relay.local");
+  const pathname = parsed.pathname;
+
+  if (method === "GET" && pathname === "/v2/bases") {
+    const bases = [...rooms.values()]
+      .filter(room => room.v2Registered)
+      .map(room => ({ ...room.info, base_id: room.name, online: room.lastPoll > 0 && Date.now() - room.lastPoll < WORKER_STALE_MS,
+        last_seen_sec: room.lastPoll ? Math.round((Date.now() - room.lastPoll) / 1000) : null,
+        queue: room.pendingTasks.size + taskJournal.list(room.name).filter(task => task.status === "pending").length }));
+    respond({ bases });
+    return;
+  }
+
+  if (method === "POST" && pathname === "/v2/register") {
+    const info = data.base || {};
+    const baseId = v2BaseId(info);
+    const sessionId = String(data.session_id || "");
+    if (!sessionId) { respond({ error: "session_id_required" }, 400); return; }
+    const room = getRoom(baseId);
+    room.info = { ...info, database_id: baseId, session_id: sessionId, bridge_protocol: "v2" };
+    room.v2Registered = true;
+    room.v2ActiveSession = sessionId;
+    room.lastPoll = Date.now();
+    v2Sessions.set(sessionId, { roomName: room.name, lastSeen: Date.now() });
+    respond({ ok: true, base_id: baseId, session_id: sessionId });
+    return;
+  }
+
+  if (method === "GET" && pathname === "/v2/pending") {
+    const sessionId = String(parsed.searchParams.get("session_id") || "");
+    const session = v2Sessions.get(sessionId);
+    if (!session) { respond({ error: "session_not_registered" }, 409); return; }
+    const room = getRoom(session.roomName);
+    session.lastSeen = Date.now();
+    notePoll(room, req);
+    if (room.v2ActiveSession !== sessionId) { respond({ hasTask: false, standby: true }); return; }
+    const durable = taskJournal.next(room.name, room.info?.database_id);
+    if (durable) {
+      respond({ hasTask: true, id: durable.id, type: durable.type, payload: durable.payload,
+        expected_database_id: durable.expected_database_id, durable: true });
+      return;
+    }
+    for (const [id, task] of room.pendingTasks) {
+      if (task.status !== "pending") continue;
+      task.status = "processing";
+      respond({ hasTask: true, id, type: task.type, payload: task.payload,
+        query: task.type === "query" ? task.payload : undefined });
+      return;
+    }
+    respond({ hasTask: false });
+    return;
+  }
+
+  if (method === "POST" && pathname === "/v2/result") {
+    const sessionId = String(data.session_id || "");
+    const session = v2Sessions.get(sessionId);
+    if (!session) { respond({ error: "session_not_registered" }, 409); return; }
+    const room = getRoom(session.roomName);
+    if (room.v2ActiveSession !== sessionId) { respond({ error: "wrong_session" }, 409); return; }
+    if (taskJournal.get(room.name, data.id)) { respond(taskJournal.complete(room.name, data)); return; }
+    const task = room.pendingTasks.get(data.id);
+    if (!task) { respond({ ok: true, duplicate: true }); return; }
+    if (task.status === "done" || task.status === "error") { respond({ ok: true, duplicate: true }); return; }
+    task.status = data.error ? "error" : "done";
+    task.result = data.result;
+    task.error = data.error;
+    respond({ ok: true });
+    return;
+  }
+
+  if (method === "GET" && pathname === "/v2/status") {
+    const room = rooms.get(normRoom(parsed.searchParams.get("base_id")));
+    if (!room) { respond({ error: "base_not_found" }, 404); return; }
+    respond(roomStatus(room));
+    return;
+  }
+
+  if (method === "GET" && pathname === "/v2/metadata") {
+    const room = rooms.get(normRoom(parsed.searchParams.get("base_id")));
+    respond(room ? { objects: room.metadata, lastUpdate: room.lastUpdate, info: room.metadataInfo } : { objects: {} });
+    return;
+  }
+
+  if (method === "POST" && pathname === "/v2/metadata") {
+    const room = rooms.get(normRoom(parsed.searchParams.get("base_id")));
+    if (!room) { respond({ error: "base_not_found" }, 404); return; }
+    const objects = data.objects || data;
+    room.metadata = objects && typeof objects === "object" ? objects : {};
+    room.lastUpdate = new Date().toISOString();
+    room.metadataInfo = room.info;
+    saveMetadata(room);
+    respond({ ok: true, total: Object.keys(room.metadata).length });
+    return;
+  }
+
+  respond({ error: "not_found", path: pathname }, 404);
 }
 
 // Диагноз на момент таймаута: молчит канал или молчит сама 1С — лечится это по-разному.
